@@ -63,12 +63,6 @@ SUPPORTED_QUANT_TYPES = {
     "x86_64": ["i2_s", "tl2"]
 }
 
-# NOTE (tl2-investigation): these are the *default* (i2_s) flags. compile()
-# below overrides them to ON when --quant-type actually selects tl1/tl2 --
-# previously this dict was passed through unconditionally, which meant
-# `-DBITNET_X86_TL2=OFF` was always forced onto the cmake command line even
-# when --quant-type tl2 was requested, so the GGML_BITNET_X86_TL2 code paths
-# were never compiled in regardless of codegen/model prep succeeding.
 COMPILER_EXTRA_ARGS = {
     "arm64": ["-DBITNET_ARM_TL1=OFF"],
     "x86_64": ["-DBITNET_X86_TL2=OFF"]
@@ -286,12 +280,7 @@ def compile():
     compiler_args = [f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_CXX_COMPILER={cxx}"] if cc else []
     if cc:
         logging.info(f"Using compiler: {cc}/{cxx}")
-    extra_args = list(COMPILER_EXTRA_ARGS[arch])
-    if args.quant_type == "tl2" and arch == "x86_64":
-        extra_args = ["-DBITNET_X86_TL2=ON"]
-    elif args.quant_type == "tl1" and arch == "arm64":
-        extra_args = ["-DBITNET_ARM_TL1=ON"]
-    run_command(["cmake", "-B", "build", *extra_args, *OS_EXTRA_ARGS.get(platform.system(), []), *compiler_args, *isa_flags()], log_step="generate_build_files")
+    run_command(["cmake", "-B", "build", *COMPILER_EXTRA_ARGS[arch], *OS_EXTRA_ARGS.get(platform.system(), []), *compiler_args, *isa_flags()], log_step="generate_build_files")
     # run_command(["cmake", "--build", "build", "--target", "llama-cli", "--config", "Release"])
     run_command(["cmake", "--build", "build", "--config", "Release", "--", f"-j{os.cpu_count() or 2}"], log_step="compile")
 
