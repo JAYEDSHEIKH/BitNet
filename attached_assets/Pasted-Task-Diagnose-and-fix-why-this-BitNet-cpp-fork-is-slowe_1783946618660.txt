@@ -1,0 +1,22 @@
+Task: Diagnose and fix why this BitNet.cpp fork is slower than llama.cpp and why setup is painful — WITHOUT rewriting the model loader, CLI, server, or inference loop. This repo is already a fork of llama.cpp: same GGML core, same CLI/server, same GGUF loader, plus three extra kernel types (I2_S: all platforms, TL1: ARM only, TL2: x86 only). Do NOT create bitnet-cli/bitnet-server/bitnet-model-loader from scratch — llama-cli/llama-server already do this. Do not delete or rewrite anything unless a diagnostic below proves it's necessary.
+
+Step 0 — Diagnose ONLY, change nothing yet. Report back:
+1. Which kernel type is actually compiled right now (I2_S, TL1, or TL2)? Check CMake cache/build flags.
+2. Was this built Release with optimizations on, or Debug?
+3. Did the setup_env.py codegen/kernel-tuning step actually complete for this specific CPU, or get skipped/defaulted?
+4. What thread count is the CLI run with (-t), vs. physical cores on this machine?
+5. If a llama.cpp binary is available, run the same prompt/token count on both and report tokens/sec for each, noting exact model + quant used. Skip this one if no llama.cpp build exists here.
+
+Stop and wait for me to review Step 0's findings before touching anything.
+
+Step 1 — Collapse setup into one command:
+- llama.cpp: mkdir build && cmake .. && make. BitNet currently: clone --recursive, create venv, pip install requirements, run setup_env.py, then build — several manual steps.
+- Write one setup.sh (and an ARM/Termux equivalent) that runs all of the above automatically: venv, pip install, the EXISTING setup_env.py codegen step, then the EXISTING cmake build — auto-detecting CPU arch/core count instead of requiring flags. This is a wrapper, not a reimplementation — do not port setup_env.py's logic into C++.
+- Target end state: fresh clone to running model in two commands: ./setup.sh then ./run.sh -m <model> -p "<prompt>".
+
+Step 2 — Only if Step 0 exposes a real gap:
+- If the wrong kernel type is selected for this CPU, or Release optimizations are off, fix that build/config issue specifically.
+- If thread count is suboptimal, default run.sh to physical core count.
+- Do not add new kernel files — I2_S/TL1/TL2 already cover both x86 and ARM.
+
+Report after each step. If you think the model loader, CLI, or server genuinely need rewriting, stop and ask me first — it shouldn't come to that.

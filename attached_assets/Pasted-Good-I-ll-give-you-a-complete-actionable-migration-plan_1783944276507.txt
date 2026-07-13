@@ -1,0 +1,306 @@
+Good — I’ll give you a complete, actionable migration plan plus a long “AI prompt” you can paste to an assistant (or use yourself) that instructs how to convert BitNet into a pure-C++ llama.cpp-style project that’s easy to build and tuned for maximum CPU speed.
+
+First I list the high-level goals I will assume for the conversion (so the file changes map to clear outcomes). Then I give a concrete file/folder-level plan: what to modify, what to delete, what to create, with a short purpose and implementation notes for each entry. After that I give the rollout plan / tests / perf checks and estimated effort. Last I produce a long, detailed AI prompt you can use to drive an automated code change.
+
+Top-level goals (assumed)
+- Single, self-contained C++ inference codebase (no Python required at runtime).
+- One or a small set of native binaries (cli, server, bench) like llama.cpp (easy build with CMake).
+- Model loading using mmap and optional on-disk preconverted cache (so no heavy conversion per-run).
+- Pre-unpack and permute bit-quantized weights at load time (move decoding cost to model load).
+- High-performance hot kernels: architecture-specific intrinsics (AVX2/AVX512, NEON/DOTPROD), runtime kernel selection, tiling autotune.
+- Minimal external runtime dependencies (keep to single-header libs where needed).
+- CLI and server parity with llama.cpp tooling (bench, server, cli).
+- Backwards-compatible model quant formats (use/produce gguf-compatible files when possible).
+- Keep GPU kernels optional and separate.
+
+Summary: files/folders to modify, delete, create
+- Category A — Delete / Remove (or move to legacy/)
+  - run_inference.py (top-level)
+  - run_inference_server.py
+  - setup_env.py (migrate functionality into C++ tools)
+  - requirements.txt (or move into tools/python/ if you want to keep Python conversion scripts)
+  - utils/*.py (any Python utils used in runtime loop — migrate to C++)
+  - gpu/convert/ or similar Python conversion scripts if they are used in runtime flows (migrate or keep as offline tools)
+  - Optionally: move Python examples to tools/python/legacy/ rather than outright deletion (safer)
+
+- Category B — Modify (existing files to change)
+  - CMakeLists.txt (top-level)
+    - Add build targets for new C++ CLI, server, bench, conversion tools, set compiler flags, and options for SIMD.
+    - Add options: -DENABLE_AVX2, -DENABLE_AVX512, -DENABLE_NEON, -DENABLE_AUTOTUNE
+    - Default Release and -O3 -march=native in Release builds, with fallback safe flags.
+  - src/CMakeLists.txt
+    - Add new source files to build: bitnet-cli.cpp, bitnet-server.cpp, model-loader.cpp, bench.cpp, autotune.cpp.
+    - Add include paths and link libraries (pthread, dl on linux).
+  - include/gemm-config.h
+    - Keep but add runtime-readable defaults or create a runtime-config header + fallback macro. Add comments for autotune.
+  - src/ggml-bitnet-mad.cpp
+    - Add function pointer dispatch and architecture-specific implementations. Separate decode vs matvec loops.
+  - src/ggml-bitnet-lut.cpp
+    - Move decoding-per-element into a load-time function and expose a decoded layout API.
+  - 3rdparty/llama.cpp/ggml/src/ggml.c (if present)
+    - Integrate I2_S/I1.58 support into ggml's compute primitives (GEMV/GEMM) following llama.cpp/ggml style.
+  - src/README.md
+    - Update build/run instructions to C++-only workflow and document autotune and runtime knobs.
+  - src/README.md (or top-level README)
+    - Update to reflect new usage: build with CMake, use bitnet-cli, show bench commands.
+  - src/Makefile or build scripts (if any)
+    - Ensure they reflect CMake-centric workflow or provide a convenience script that runs CMake.
+  - src/ggml-bitnet-*.h / headers
+    - Add clear APIs for pre-unpacked weight storage and an init interface.
+
+- Category C — Create (new files / folders)
+  - tools/cli/bitnet-cli.cpp (and headers)
+    - Single binary like llama-cli: loads model, pre-unpacks weights, runs prompt/generation loop, exposes -m / -t / -n / -p / -cnv flags.
+  - tools/server/bitnet-server.cpp
+    - OpenAI-compatible REST server (like llama-server) that reuses same C++ inference library.
+  - tools/bench/bitnet-bench.cpp
+    - End-to-end benchmarking tool using same inference core (tokens/sec, internal breakdown between decode/matvec/sampling).
+  - src/bitnet-model-loader.cpp + bitnet-model-loader.h
+    - Responsibilities:
+      - Parse the GGUF or BitNet model format,
+      - Pre-unpack 1.58/2-bit weights into int8/int32 blocks,
+      - Permute weights into the memory layout the kernel expects,
+      - Provide mmap-backed caching: produce a sidecar file (e.g., model.gguf.i2s.decoded or model-decoded.cache) and reuse if timestamp/sha matches,
+      - Expose APIs: load_model(path, options), free_model(model).
+  - src/bitnet-inference.cpp + bitnet-inference.h
+    - High-level inference loop (tokenization integration, kv cache, sampling). Mirrors llama.cpp structure (clear separation between model, graph, kv cache, sampler).
+  - src/bitnet-kernels/
+    - Clean, organized kernels: bitnet-kernels-avx2.cpp, bitnet-kernels-avx512.cpp, bitnet-kernels-neon.cpp, bitnet-kernels-scalar.cpp
+    - Each implements the same exposed function signatures; at runtime pick the best implementation.
+  - src/autotune.cpp / autotuner.h
+    - Small tool that runs microbenchmarks (a few GEMV shapes) and selects ROW_BLOCK_SIZE / COL_BLOCK_SIZE / PARALLEL_SIZE, stores results in ~/.bitnet/autotune.json.
+  - src/mmap_cache.cpp / mmap_cache.h
+    - Utilities for efficiently writing/reading the preconverted cache (mmap-backed file descriptors).
+  - include/bitnet.h
+    - Public header that binds everything together for third party consumers.
+  - tools/convert/*.cpp
+    - Migrate Python conversion helpers (convert_safetensors, convert_checkpoint) into C++ offline conversion tools or keep as Python-only offline utilities in tools/python/ if desired.
+  - docs/build.md, docs/install.md, docs/perf.md
+    - Installation and performance tuning guides modeled on llama.cpp docs.
+  - .github/workflows/build.yml
+    - CI to build Release for major platforms and run unit microbenchmarks.
+  - tests/bench_tests.cpp and tests/unit_*.cpp
+    - Regression tests for model loader equivalence and small microbenchmarks to avoid regressions.
+  - examples/simple/ bitnet-simple.cpp
+    - Minimal example app demonstrating a simple completion.
+
+- Category D — Files to inspect & adapt (may require small edits)
+  - src/ggml-bitnet-mad.cpp and src/ggml-bitnet-lut.cpp (hot kernels)
+  - src/CMakeLists.txt and top-level CMakeLists.txt (build flags)
+  - gpu/ (if you keep GPU kernels, integrate but keep optional)
+  - preset_kernels/ (ensure each preset is documented and built)
+  - 3rdparty/llama.cpp — reconcile with upstream ggml improvements; either keep aligned or vendor a minimal subset.
+
+Detailed change-by-change notes (per file/folder)
+- Top-level: remove or move Python runtime scripts
+  - run_inference.py, run_inference_server.py, setup_env.py:
+    - Purpose now: purely developer/utility conversion scripts. Either port their functionality to C++ tools/convert, or keep them in tools/python/ for offline conversions only.
+    - If you are going fully C++: implement equivalent logic in tools/convert/setup_env.cpp and call that during model preparation.
+  - requirements.txt:
+    - If all runtime Python is removed, keep only a small requirements.txt inside tools/python/ if you want to keep conversion scripts in Python. Otherwise delete.
+
+- src/
+  - Add bitnet-model-loader.cpp / .h:
+    - Implement model parsing and pre-unpack. Pre-unpack does:
+      1) Read GGUF or BitNet gguf/safetensors.
+      2) For each weight tensor in 1-bit/1.58/2-bit: decode whole tensor into int8 buffer (one-time cost).
+      3) Permute into block layout used by kernels (documented in gpu/README.md).
+      4) Optionally write an on-disk cache file with a simple header (model SHA / timestamp / format version) and memory-map it on subsequent runs.
+    - Expose APIs for kernel consumption that present contiguous memory and metadata.
+  - Modify ggml-bitnet-lut.cpp
+    - Move decoding code out of hot gemv loops and into bitnet-model-loader’s preprocessing.
+    - Keep a fast in-memory lookup table for the decoded bits to accelerate activation unpacking if required.
+  - Modify ggml-bitnet-mad.cpp
+    - Convert to a dispatching design:
+      - public function: bitnet_gemv(n, k, weight_ptr, input_ptr, output_ptr, opt)
+      - internal dispatch: if runtime->has_avx512 -> call avx512_impl; else if has_avx2 -> avx2_impl; else neon_impl; else scalar_impl.
+    - Implement vectorized inner loops (intrinsics), and ensure alignment and prefetching where beneficial.
+  - New autotuning code
+    - Test a small set of ROW_BLOCK_SIZE and COL_BLOCK_SIZE candidates and pick best throughput. Store results in configuration file.
+  - Add bench & sampler code
+    - Reuse or port llama.cpp sampling code (temperature/top-k/top-p) and ensure samples match previous outputs.
+
+- CMake & build
+  - Add CMake options:
+    - BITNET_ENABLE_NEON (default ON for ARM)
+    - BITNET_ENABLE_AVX2
+    - BITNET_ENABLE_AVX512
+    - BITNET_ENABLE_AUTOTUNE
+    - BITNET_BUILD_SERVER
+    - BITNET_BUILD_BENCH
+  - Ensure Release builds use -O3 and if user passes BITNET_USE_NATIVE=ON then add -march=native.
+  - Provide straightforward build command:
+    - mkdir build && cd build
+    - cmake .. -DCMAKE_BUILD_TYPE=Release -DBITNET_ENABLE_AVX2=ON -DBITNET_BUILD_SERVER=ON
+    - cmake --build . -j$(nproc)
+
+- docs & examples
+  - Provide build instructions for Linux/macOS/Windows (msvc/clang) and Apple silicon.
+  - Provide troubleshooting guide for CPU flags and autotune.
+
+Tests / Benchmarks to add/port
+- Add microbenchmarks for:
+  - decode/unpack time (pre-unpack vs on-the-fly)
+  - single GEMV shapes used in generation
+  - KV cache update & use
+  - end-to-end tokens/sec with fixed prompt/generation length
+- Add unit tests verifying that:
+  - model loader produces identical float outputs (sanity check) compared to existing reference (maybe run a small check with python conversion once).
+  - sampling results with deterministic seed produce same discrete tokens (for regression).
+
+Migration strategy (safe & incremental)
+1. Keep all original code in a branch; create new C++ modules while leaving Python converters in place.
+2. Implement model-loader and pre-unpack + cache; add an option in run_inference.py to use the preconverted cache (so you can validate parity before deleting Python).
+3. Implement bitnet-cli that uses the C++ model loader and kernels. Start with scalar kernel and add AVX2/NEON kernels iteratively.
+4. Add bench and autotuner; run on representative machines and commit presets.
+5. When parity is validated and speed targets met, deprecate and remove Python runtime scripts.
+
+Effort & risk estimate
+- Low risk / quick wins (1–3 days)
+  - Add model loader pre-unpack + on-disk cache (basic scalar decode)
+  - Add a minimal CLI using scalar kernels
+  - CMake build target for CLI
+- Moderate effort (1–3 weeks)
+  - Implement vectorized AVX2/NEON kernels and dispatch
+  - Add autotune and bench
+  - Add mmap-backed caching and robust model loader
+- More effort (3–8 weeks)
+  - AVX512/dp4a optimizations, multi-arch CI, server implementation and full parity w/ GPU path
+- Risk zones:
+  - Kernel correctness (bit extraction/permute correctness must be verified)
+  - Numerical equivalence for quantized formats (embedding quantization may affect quality — keep tests)
+  - Cross-platform SIMD intrinsics complexity (ensure a scalar fallback that is correct)
+
+Checklist you (or an automated agent) can follow to implement the migration
+- [ ] Add new C++ model loader that pre-unpacks & caches.
+- [ ] Add bitnet-core C++ library (bitnet-inference, kernels, sampler).
+- [ ] Implement and test scalar reference kernels.
+- [ ] Add CLI that uses lib.
+- [ ] Add bench & autotune. Run autotune on target hardware and store presets.
+- [ ] Implement AVX2 & NEON kernels and runtime dispatch.
+- [ ] Profile: verify decode moved to load-time, confirm expected speedups.
+- [ ] Port/translate any Python conversion tools to C++ (optional) or keep as offline utilities.
+- [ ] Update CMake and docs; add CI.
+
+Now — the big paste-ready AI prompt
+Use this prompt to instruct an AI coding assistant or an automated agent to implement the migration. It’s intentionally long and explicit; tweak bits for the environment (compiler choices, target architectures).
+
+Prompt start — paste this whole block to the assistant you want to run the migration:
+"""
+Task: Convert microsoft/BitNet into a pure C++ inference project with the ease-of-use and performance characteristics of ggml-org/llama.cpp. The goal: no Python required at runtime, a single/reasonable set of native binaries (cli, server, bench), a model loader that pre-unpacks and caches bit-quantized weights, architecture-specific high-performance kernels (AVX2/AVX512/NEON), runtime kernel selection, autotuning of tiling parameters, mmap-backed caches for preconverted tensors, and a simple CMake-based workflow.
+
+Requirements (must satisfy):
+1. Runtime is pure C++. Python scripts are allowed as offline developer utilities only (tools/python/). The default user flow should not require Python.
+2. CLI: produce an executable bitnet-cli with same basic CLI flags as llama-cli:
+   - -m/--model, -t/--threads, -n/--n-predict, -p/--prompt, -c/--ctx-size, -temp/--temperature, -cnv
+3. Server: produce bitnet-server (optional feature build), an OpenAI-compatible HTTP server using the same C++ library code.
+4. Model loader: implement src/bitnet-model-loader.cpp/h that:
+   - Parses GGUF or BitNet format (if the repo uses safetensors/gguf, support both).
+   - Pre-decodes 1.58/2-bit weights to an int8/int32 intermediate in the permuted block layout kernels expect.
+   - Writes and uses a cache sidecar file (e.g., model.gguf.i2s.decoded) that includes a header with model SHA/version. On load, use the cache if it matches.
+   - Uses mmap to map the cache into memory for fast startup.
+5. Kernels:
+   - Add a bitnet-kernels/ directory with separate impl files: kernels-avx2.cpp, kernels-avx512.cpp, kernels-neon.cpp, kernels-scalar.cpp.
+   - Expose a single API (e.g., bitnet_gemv(...)) and dispatch at runtime based on CPU features.
+   - Implement intrinsics-based inner loops for AVX2 and NEON. AVX512 optional but preferred.
+6. Move decoding out of the inner gemv/gemm loops — decoding must be performed once at load time.
+7. Autotune: Add an autotuner that tries a small matrix-shape grid, selects ROW_BLOCK_SIZE, COL_BLOCK_SIZE, and PARALLEL_SIZE, and persists results in ~/.bitnet/autotune.
+8. Build:
+   - Use CMake. Add top-level options:
+     -BITNET_ENABLE_AVX2=ON/OFF, BITNET_ENABLE_AVX512, BITNET_ENABLE_NEON, BITNET_ENABLE_AUTOTUNE, BITNET_BUILD_SERVER.
+   - Release builds default to -O3 and -march=native (unless explicitly overridden).
+9. Bench: Implement tools/bench/bitnet-bench.cpp that runs a standard generation workload (pp128+tg128) and outputs tokens/sec and breakdown of time spent in decode/matvec/sampler.
+10. Tests:
+   - Implement microbench tests measuring decode time and GEMV time for several shapes.
+   - Add unit tests ensuring the pre-unpack transformation preserves bit patterns (small tensor golden tests).
+11. Docs:
+   - Add docs/build.md and docs/perf.md with instructions for building on Linux and macOS (Apple silicon), and autotune guidance.
+
+Files to add (create these exact paths)
+- src/bitnet-model-loader.h
+- src/bitnet-model-loader.cpp
+- src/bitnet-inference.h
+- src/bitnet-inference.cpp
+- src/bitnet-kernels/kernels-avx2.cpp
+- src/bitnet-kernels/kernels-avx512.cpp (optional)
+- src/bitnet-kernels/kernels-neon.cpp
+- src/bitnet-kernels/kernels-scalar.cpp
+- src/bitnet-kernels/kernels.h (exposes unified API)
+- tools/cli/bitnet-cli.cpp
+- tools/server/bitnet-server.cpp
+- tools/bench/bitnet-bench.cpp
+- src/autotune.cpp, include/autotune.h
+- src/mmap_cache.cpp, include/mmap_cache.h
+- include/bitnet.h
+- docs/build.md
+- docs/perf.md
+- tests/bench_tests.cpp
+- examples/simple/bitnet-simple.cpp
+
+Files to modify (edit these paths)
+- CMakeLists.txt (top-level): add options and new targets.
+- src/CMakeLists.txt: add new sources & libraries.
+- include/gemm-config.h: add runtime-tunable defaults and documentation for parameters.
+- src/ggml-bitnet-mad.cpp: refactor to call kernels.h API and remove/avoid inline per-token decoding.
+- src/ggml-bitnet-lut.cpp: extract decode code to model-loader, keep only lookup utilities.
+- 3rdparty/llama.cpp/ggml/src/ggml.c (if a copy is vendored): ensure GEMM/GEMV integration for I2_S is consistent.
+- src/README.md & top-level README.md: replace Python-first instructions with CMake-first instructions and add examples.
+
+Files to deprecate / move (phase out)
+- run_inference.py -> move to tools/python/run_inference.py for legacy usage
+- run_inference_server.py -> move to tools/python/ (optional)
+- setup_env.py -> implement equivalent as tools/convert/setup_env.cpp (or keep as tools/python/setup_env.py for developer convenience)
+- utils/*.py -> migrate key utilities to C++ under tools/convert or tools/bench. Keep any remaining Python-only conversion scripts in tools/python/
+
+Performance correctness & validation tasks (automated)
+1. Implement small end-to-end comparison harness that:
+   - Uses a small test gguf/safetensors model (or a dummy model) to generate 5 tokens with the Python runtime and once with the new C++ binary (or with a reference scalar path).
+   - Confirms outputs match (or differ within acceptable quantization boundaries).
+2. Microprofiling:
+   - Time decode step separately and assert decode_time < 10% of total after pre-unpack (goal: decode is load-time only).
+   - Time GEMV operations and check vectorization is actually used (check via compiler reports or compile-time flags).
+3. Bench results:
+   - Provide baseline tokens/sec before change (current BitNet python-run) and measure improvement iteratively.
+
+Coding style & constraints
+- Keep dependencies small. Use single-header libs for HTTP (e.g., cpp-httplib) and JSON (nlohmann/json).
+- Use C++17 minimum.
+- Keep code formatted and documented.
+- Do not modify remote upstream ggml unless you can demonstrate tests and compatibility.
+
+Deliverables for each incremental PR (break into small changes)
+1. PR #1: Add bitnet-model-loader and a scalar bitnet-cli. Add CMake targets and docs. Provide unit tests for loader.
+2. PR #2: Add kernels-avx2 and runtime dispatch; add autotune scaffold. Add bench and collect baseline.
+3. PR #3: Add NEON implementation; add cache/mmap optimization and presets for common CPU families.
+4. PR #4: Add server and CI, finish docs, deprecate Python runtime scripts.
+
+Hints for implementation details (important)
+- Use mmap for the preconverted cache with O_RDONLY mapping to reduce startup time. Use fadvise to hint the OS if needed.
+- The cache file format: small header with model hash (e.g., SHA256 of the gguf file) and a version number. Then one contiguous region per tensor with offsets in the header.
+- Permute weights to maximize contiguous memory access in the inner loop: use 16x32 or the permutation described in the BitNet/gpu docs if that is used by the kernel.
+- For AVX2, block the inner loop into 8 or 16 wide lanes and use _mm256_loadu_si256 and multiply-add intrinsics (or dp4a where available). Keep scalar fallback path for correctness.
+- Ensure threadpool work items are sized to fit L2/L3 cache for large matrix shapes — autotune should pick a good row/col block size.
+
+Testing environment & commands to run (example)
+- Build:
+  mkdir build && cd build
+  cmake .. -DCMAKE_BUILD_TYPE=Release -DBITNET_ENABLE_AVX2=ON -DBITNET_ENABLE_AUTOTUNE=ON
+  cmake --build . -j$(nproc)
+- Run CLI:
+  ./build/bin/bitnet-cli -m models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf -t 8 -p "Hello" -n 128
+- Run bench:
+  ./build/bin/bitnet-bench -m models/... -p 128 -n 128 -t 8
+
+Permissions, safety & review
+- Keep all changes in a branch. Do not open PRs from the assistant automatically. Create runnable patches and leave commit messages for a developer to review.
+
+If you agree to that plan, implement PR #1 first:
+- Add the model-loader, scalar bitnet-cli, add CMake changes, add a small test model or a small dummy model generator, and update README with the CMake steps.
+
+End of prompt.
+"""
+
+If you want I can next:
+- produce a concrete diff/patch for the first incremental PR described above (bitnet-model-loader + scalar CLI + CMake changes + tests), or
+- produce the implementation skeletons for bitnet-model-loader.cpp/.h and bitnet-cli.cpp (full file templates you can paste into repo).
+Which one do you want me to produce now?
