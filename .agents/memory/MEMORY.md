@@ -1,2 +1,3 @@
 - [Nix/Replit clang can't link C/C++](nix-clang-broken-link.md) — probe clang before relying on it; fall back to gcc/g++ when CRT objects are missing.
 - [Don't rely on -march=native in sandboxes](nix-no-march-native.md) — NIX_ENFORCE_NO_NATIVE blocks it; pass explicit ISA flags (e.g. AVX2+FMA) instead.
+- [bitnet.cpp TL2 kernel path](bitnet-tl2-kernels.md) — TL2 needs its CMake flag actually wired to quant-type, per-model kernel codegen, and a converter that matches the checkpoint's tokenizer/arch name.
