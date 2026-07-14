@@ -1,0 +1,21 @@
+First full scan this project then analyses everything then here your past works now do this :
+
+New branch: cli-packaging. Do not touch tl2-investigation or main's converter work — this is additive, separate scope.
+
+Goal: unify llama-cli/llama-server (inherited from the llama.cpp fork) behind one `bitnet` binary with subcommands, so end users never see Python, never build from source, and never pass raw llama-cli flags.
+
+1. Create a thin C++ entrypoint (tools/cli/bitnet.cpp) that dispatches to existing logic based on argv[1]:
+   - `bitnet run <model> [prompt]` -> resolves model (see 2), then calls the same code path llama-cli already uses.
+   - `bitnet serve <model>` -> same, routed to llama-server's existing logic.
+   - `bitnet pull <model>` -> see 2.
+   Do not reimplement inference/serving logic — this file only parses subcommands and calls existing entrypoints/functions. If llama-cli/llama-server are separate binaries today rather than callable functions, wrap them as subprocesses for now rather than refactoring their internals — refactor later if needed.
+
+2. Model resolution + pull:
+   - Add a static models.json manifest (repo root or docs/) with entries like: {"name": "bitnet-2b-4t", "gguf_url": "<hf url>", "quant": "i2_s", "tl2_preset_url": null}.
+   - `bitnet pull <name>` looks up the manifest, downloads the GGUF to a local cache dir (e.g. ~/.bitnet/models/), and if tl2_preset_url is set, also fetches the matching preset_kernels header/config. No Python invoked.
+   - `bitnet run <name>` auto-pulls if not cached, then runs — same one-command feel as `ollama run`.
+   - If a model has a TL2 preset available, note it in output ("using TL2 preset for faster inference") but this build still defaults to the I2_S-compiled binary unless a variant binary for that model exists — do not attempt runtime TL2 switching without recompiling; that's out of scope here.
+
+3. Do not touch AVX512 flag, thread defaults, or anything from Step 1/2 — reuse what's already fixed there.
+
+Report back with: does dispatching to llama-cli/llama-server as subprocesses work cleanly, or is there a blocker that requires deeper refactoring? Stop and ask before doing any deeper refactor of the inherited llama.cpp CLI/server code itself.

@@ -1,0 +1,15 @@
+Step 1 - done and verified
+1. Thread default — fixed. Removed the hardcoded default=2 for -t in both run_inference.py and run_inference_server.py. Now -t is omitted entirely unless the user passes it, so llama.cpp's own default takes over — I checked common.cpp/common.h: it already defaults n_threads = -1, which resolves via std::thread::hardware_concurrency()-based detection at runtime. No hardcoded number anywhere on the C++ side either — that part of llama.cpp was already correct; the bug was purely the two Python wrapper scripts silently overriding it.
+
+2. AVX512 — added as an explicit opt-in CMake option. CMakeLists.txt now has option(BITNET_ENABLE_AVX512 ... OFF), which forwards to GGML_AVX512=ON when enabled. ARM/NEON path untouched. setup_env.py --use-avx512 routes through this same option (renamed from directly setting GGML_AVX512 last session, so there's one documented switch). Wrote docs/build.md explaining it's off by default because AVX512 isn't universal, and that it's on for this Replit build specifically because the sandbox CPU (Xeon Platinum 8581C) has full AVX512+VNNI — rebuild with it off for other hardware.
+
+Build + basic run confirmed: Rebuilt clean with python3 setup_env.py --quant-type i2_s --use-avx512. CMakeCache shows BITNET_ENABLE_AVX512:BOOL=ON, GGML_AVX512:BOOL=ON. Downloaded the small pre-quantized microsoft/BitNet-b1.58-2B-4T-gguf (1.1GB, no conversion needed) and ran it through run_inference.py:
+
+system_info: n_threads = 2 (n_threads_batch = 2) / 2 | AVX = 1 | AVX2 = 1 | AVX512 = 1 | FMA = 1 | F16C = 1 | ...
+The capital of France is Paris.
+Answer: Paris is the capital of France. It is known for its iconic landmarks...
+AVX512 = 1 confirms the build flag took effect; n_threads = 2 was picked by llama-cli itself (this box has 2 cores) with zero -t passed by the wrapper — confirms the hardcode is gone, not just coincidentally right.
+
+One incidental fix I made to get setup_env.py running at all in this sandbox: pip install 3rdparty/llama.cpp/gguf-py was failing with externally-managed-environment (PEP 668, Nix-specific), unrelated to your two asks but blocking any verification. Added a fallback to --break-system-packages only when that specific error occurs.
+
+Ready for Step 2 (TL2 branch investigation) whenever you want me to proceed.

@@ -1,0 +1,18 @@
+Step 2 (TL2 investigation) — done on tl2-investigation branch, isolated from main
+Why TL2 never worked, in order of what I found:
+
+The CMake flag was silently dead. setup_env.py passed -DBITNET_X86_TL2=OFF unconditionally on every build, even when you asked for --quant-type tl2. So the kernel header got generated correctly, but the compile-time flag that actually turns on those code paths was never set — the binary silently fell back to generic paths. This alone explains why TL2 "never worked": it was never actually compiled in, regardless of model or codegen. Fixed on the branch by setting -DBITNET_X86_TL2=ON when --quant-type tl2 is selected.
+
+TL2 does need its own per-model build, confirmed. Unlike I2_S (generic, works with any model), TL2's kernel header (bitnet-lut-kernels.h) has model-specific block-size params baked into compiled C++ — switching models means regenerating and recompiling, or using a matching preset_kernels/<model>/ preset. This is a real workflow cost to flag, not something I smoothed over.
+
+The vendored HF→GGUF converter only understands older BitNet checkpoints. The current official microsoft/BitNet-b1.58-2B-4T uses "BitNetForCausalLM" (capital N) and ships a fast tokenizer.json only — the converter expects "BitnetForCausalLM" and a sentencepiece tokenizer.model. I added a one-line architecture-name alias (unblocks dispatch), but the sentencepiece-only vocab loading is a separate, deeper limitation I didn't touch. To actually test TL2 I used the older 1bitLLM/bitnet_b1_58-large (700M) checkpoint instead, which the converter already supports natively.
+
+Result — TL2 runs without crashing and produces coherent output. Benchmarked both quant types on the same model, same box, same AVX512 build:
+
+I2_S (3 runs)TL2 (3 runs)
+eval throughput30–36 tok/s39–44 tok/s
+TL2 was consistently faster (~25–40%) on this small model, no crashes. This is a single small model with pretuned kernels though — not proof it holds for the models you actually care about, especially since each new model needs its own kernel codegen/tuning pass.
+
+Isolation: all Step 2 changes (CMake flag fix, arch alias, generated TL2 kernel header for bitnet_b1_58-large) live only on the tl2-investigation branch. main is untouched and rebuilt back to the verified Step 1 state (I2_S + AVX512, no TL2 leakage) — confirmed clean.
+
+Per your instruction, I have not changed the default. I2_S stays the default; nothing merges into main from this branch unless you want to promote it. Given the positive-but-narrow result, want me to test TL2 on a larger/more representative model before you decide on next steps, or is this enough to close out Step 2 for now?
