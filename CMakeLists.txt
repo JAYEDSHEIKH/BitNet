@@ -49,6 +49,9 @@ add_subdirectory(src)
 set(LLAMA_BUILD_SERVER ON CACHE BOOL "Build llama.cpp server" FORCE)
 add_subdirectory(3rdparty/llama.cpp)
 
+# Thin subcommand dispatcher (cli-packaging) — no llama deps, pure C++17.
+add_subdirectory(tools/cli)
+
 # install
 
 include(GNUInstallDirs)

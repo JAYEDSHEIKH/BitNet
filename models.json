@@ -1,0 +1,61 @@
+{
+  "_comment": "BitNet model manifest for 'bitnet pull / run / serve'. Add entries here to make a model available by name. gguf_url must point to a pre-quantized .gguf file (I2_S format unless noted). tl2_preset_url is optional and reserved for future TL2 auto-setup; leave null for now.",
+  "models": [
+    {
+      "name": "bitnet-2b-4t",
+      "aliases": ["2b", "2b-4t", "default"],
+      "description": "BitNet b1.58 2B parameters, 4 trillion training tokens (Microsoft). Recommended starting point.",
+      "quant": "i2_s",
+      "gguf_url": "https://huggingface.co/microsoft/BitNet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf",
+      "tl2_preset_url": null
+    },
+    {
+      "name": "bitnet-large",
+      "aliases": ["large", "700m"],
+      "description": "bitnet_b1_58-large (~700M). Older checkpoint; TL2-compatible (see tl2-investigation branch).",
+      "quant": "i2_s",
+      "gguf_url": "https://huggingface.co/1bitLLM/bitnet_b1_58-large/resolve/main/ggml-model-i2_s.gguf",
+      "tl2_preset_url": null
+    },
+    {
+      "name": "bitnet-3b",
+      "aliases": ["3b"],
+      "description": "bitnet_b1_58-3B. Larger 1-bit model from the 1bitLLM family.",
+      "quant": "i2_s",
+      "gguf_url": "https://huggingface.co/1bitLLM/bitnet_b1_58-3B/resolve/main/ggml-model-i2_s.gguf",
+      "tl2_preset_url": null
+    },
+    {
+      "name": "llama3-8b-bitnet",
+      "aliases": ["llama3-8b", "8b"],
+      "description": "Llama3-8B-1.58-100B-tokens. 8B params, 1.58-bit, trained on 100B tokens.",
+      "quant": "i2_s",
+      "gguf_url": "https://huggingface.co/HF1BitLLM/Llama3-8B-1.58-100B-tokens/resolve/main/ggml-model-i2_s.gguf",
+      "tl2_preset_url": null
+    },
+    {
+      "name": "falcon3-7b-bitnet",
+      "aliases": ["falcon-7b"],
+      "description": "Falcon3-7B-Instruct-1.58bit by TII.",
+      "quant": "i2_s",
+      "gguf_url": "https://huggingface.co/tiiuae/Falcon3-7B-Instruct-1.58bit/resolve/main/ggml-model-i2_s.gguf",
+      "tl2_preset_url": null
+    },
+    {
+      "name": "falcon3-3b-bitnet",
+      "aliases": ["falcon-3b"],
+      "description": "Falcon3-3B-Instruct-1.58bit by TII.",
+      "quant": "i2_s",
+      "gguf_url": "https://huggingface.co/tiiuae/Falcon3-3B-Instruct-1.58bit/resolve/main/ggml-model-i2_s.gguf",
+      "tl2_preset_url": null
+    },
+    {
+      "name": "falcon3-1b-bitnet",
+      "aliases": ["falcon-1b", "tiny"],
+      "description": "Falcon3-1B-Instruct-1.58bit by TII. Good for testing on limited hardware.",
+      "quant": "i2_s",
+      "gguf_url": "https://huggingface.co/tiiuae/Falcon3-1B-Instruct-1.58bit/resolve/main/ggml-model-i2_s.gguf",
+      "tl2_preset_url": null
+    }
+  ]
+}
