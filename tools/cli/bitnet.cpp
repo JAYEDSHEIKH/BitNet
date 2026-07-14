@@ -1,485 +1,469 @@
 // tools/cli/bitnet.cpp
 //
-// Thin dispatcher: parses subcommands and invokes llama-cli / llama-server as
-// subprocesses.  All inference and serving logic stays in those binaries —
-// this file only resolves models and exec()s the right child process.
+// Commands (the complete surface — nothing else):
 //
-// Subcommands
-//   bitnet run   <model> [prompt...]   – resolve model, exec llama-cli
-//   bitnet serve <model>               – resolve model, exec llama-server
-//   bitnet pull  <name>                – download GGUF to ~/.bitnet/models/
-//   bitnet list                        – list known models from manifest
+//   bitnet run <model.gguf> [--state] [prompt words...]
+//     No prompt  → interactive REPL (Ctrl-D or /bye exits)
+//     Prompt     → one-shot, stream tokens, exit
+//     --state    → same, plus live tok/s display + summary after each turn
 //
-// Model argument may be:
-//   • A name from models.json  (e.g. "bitnet-2b-4t")  → auto-resolved / pulled
-//   • A file path              (e.g. "models/foo.gguf") → used as-is
+//   bitnet help
+//
+// Model is ALWAYS a local .gguf path supplied by the user.
+// This binary never downloads, converts, or resolves named models.
+// Inference is done by sibling binary llama-cli (found next to this binary).
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <optional>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#  include <process.h>   // _execvp / _spawnvp
-#  include <windows.h>
+#ifndef _WIN32
+#  include <sys/select.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
+
+namespace fs  = std::filesystem;
+namespace clk = std::chrono;
+using hrc     = clk::steady_clock;
+
+// ---------------------------------------------------------------------------
+// Kernel name — baked in at compile time via CMake define
+// ---------------------------------------------------------------------------
+#if defined(BITNET_KERNEL_TL2)
+static constexpr const char *KERNEL_NAME = "TL2";
+#elif defined(BITNET_KERNEL_TL1)
+static constexpr const char *KERNEL_NAME = "TL1";
 #else
-#  include <unistd.h>    // execvp, fork
-#  include <sys/wait.h>  // waitpid
+static constexpr const char *KERNEL_NAME = "I2_S";
 #endif
 
-#include "json.hpp"
-
-namespace fs = std::filesystem;
-using json   = nlohmann::json;
-
 // ---------------------------------------------------------------------------
-// Helpers
+// Binary location helpers
 // ---------------------------------------------------------------------------
 
-static fs::path home_dir() {
-    const char *h = std::getenv("HOME");
-    if (h && *h) return fs::path(h);
-#ifdef _WIN32
-    const char *ud = std::getenv("USERPROFILE");
-    if (ud && *ud) return fs::path(ud);
-#endif
-    return fs::path(".");
-}
-
-static fs::path cache_dir() {
-    return home_dir() / ".bitnet" / "models";
-}
-
-// Return the directory that contains the currently running binary.
 static fs::path self_dir(const char *argv0) {
-    try {
-#ifdef _WIN32
-        char buf[MAX_PATH] = {};
-        GetModuleFileNameA(nullptr, buf, sizeof(buf));
-        return fs::path(buf).parent_path();
-#else
-        // /proc/self/exe works on Linux; fall back to argv[0]
-        std::error_code ec;
-        auto p = fs::read_symlink("/proc/self/exe", ec);
-        if (!ec) return p.parent_path();
-        return fs::path(argv0).parent_path();
+    std::error_code ec;
+#ifndef _WIN32
+    auto p = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) return p.parent_path();
 #endif
-    } catch (...) {
-        return fs::path(argv0).parent_path();
-    }
+    return fs::path(argv0).parent_path();
 }
 
-// Walk up from `start` looking for `filename`, up to `max_levels` parents.
-static std::optional<fs::path> find_upward(const fs::path &start,
-                                           const std::string &filename,
-                                           int max_levels = 4) {
-    fs::path cur = start;
-    for (int i = 0; i <= max_levels; ++i) {
-        auto candidate = cur / filename;
-        if (fs::exists(candidate)) return candidate;
-        if (cur == cur.parent_path()) break;
-        cur = cur.parent_path();
-    }
-    return std::nullopt;
-}
-
-// Locate models.json: ~/.bitnet/models.json first, then walk up from binary.
-static std::optional<fs::path> find_manifest(const fs::path &bin_dir) {
-    auto user_manifest = home_dir() / ".bitnet" / "models.json";
-    if (fs::exists(user_manifest)) return user_manifest;
-    return find_upward(bin_dir, "models.json");
-}
-
-// Locate a sibling binary (llama-cli, llama-server) next to this binary.
-static fs::path sibling_binary(const fs::path &bin_dir, const std::string &name) {
-#ifdef _WIN32
-    auto p = bin_dir / (name + ".exe");
-    if (fs::exists(p)) return p;
-    return bin_dir / name;  // let exec fail with a clear error
-#else
+static std::string sibling_binary(const fs::path &bin_dir,
+                                  const std::string &name) {
     auto p = bin_dir / name;
-    if (fs::exists(p)) return p;
-    // Fallback: try PATH (useful if running from a non-build-dir install)
-    return fs::path(name);
-#endif
+    if (fs::exists(p)) return p.string();
+    return name;  // fall back to PATH
 }
 
 // ---------------------------------------------------------------------------
-// Manifest loading
+// Live display on stderr (so it doesn't mix with token output on stdout)
 // ---------------------------------------------------------------------------
 
-struct ModelEntry {
-    std::string name;
-    std::vector<std::string> aliases;
-    std::string gguf_url;
-    std::string quant;
-    std::string tl2_preset_url;  // empty = none
-    std::string description;
+static int    s_live_len    = 0;  // columns of the current \r line
+static bool   s_live_active = false;
+
+static void live_update(double toks_per_sec, double elapsed) {
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf),
+                     "\r  generating...  %.1f tok/s  (%.1f s elapsed)  ",
+                     toks_per_sec, elapsed);
+    fwrite(buf, 1, n, stderr);
+    fflush(stderr);
+    s_live_len    = n;
+    s_live_active = true;
+}
+
+static void live_clear() {
+    if (!s_live_active) return;
+    fprintf(stderr, "\r%*s\r", s_live_len + 2, "");
+    fflush(stderr);
+    s_live_active = false;
+    s_live_len    = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Timing parser — reads llama-cli's -v output from its stderr
+// ---------------------------------------------------------------------------
+
+struct Timings {
+    int    eval_tokens    = -1;
+    double eval_toks_sec  = -1.0;
+    double total_ms       = -1.0;
+    int    n_threads      = -1;
 };
 
-static std::vector<ModelEntry> load_manifest(const fs::path &manifest_path) {
-    std::ifstream f(manifest_path);
-    if (!f) {
-        std::cerr << "bitnet: cannot open manifest " << manifest_path << "\n";
-        return {};
+static Timings parse_llama_stderr(const std::string &buf) {
+    Timings t;
+    std::istringstream ss(buf);
+    std::string line;
+    while (std::getline(ss, line)) {
+        // "... eval time = 1234.56 ms /  127 runs  (  9.72 ms per token, 102.89 tokens per second)"
+        // matches both llama_print_timings and llama_perf_context_print prefixes
+        auto ep = line.find("eval time =");
+        if (ep != std::string::npos && line.find("prompt") == std::string::npos) {
+            double ms; int runs; double ms_per; double tps;
+            if (sscanf(line.c_str() + ep,
+                       "eval time = %lf ms / %d run%*s (%*[^,], %lf tokens per second)",
+                       &ms, &runs, &tps) == 3) {
+                t.eval_tokens   = runs;
+                t.eval_toks_sec = tps;
+            }
+        }
+        // "... total time = 1357.89 ms /  137 tokens"
+        auto tp = line.find("total time =");
+        if (tp != std::string::npos) {
+            double ms;
+            if (sscanf(line.c_str() + tp, "total time = %lf", &ms) == 1)
+                t.total_ms = ms;
+        }
+        // "system_info: n_threads = 2 ..."
+        if (line.find("system_info:") != std::string::npos) {
+            auto np = line.find("n_threads =");
+            if (np != std::string::npos) {
+                int nt;
+                if (sscanf(line.c_str() + np, "n_threads = %d", &nt) == 1)
+                    t.n_threads = nt;
+            }
+        }
     }
-    json j;
-    try { f >> j; } catch (const json::exception &e) {
-        std::cerr << "bitnet: manifest parse error: " << e.what() << "\n";
-        return {};
-    }
-    std::vector<ModelEntry> entries;
-    for (auto &item : j.value("models", json::array())) {
-        ModelEntry m;
-        m.name        = item.value("name", "");
-        m.gguf_url    = item.value("gguf_url", "");
-        m.quant       = item.value("quant", "i2_s");
-        m.description = item.value("description", "");
-        // tl2_preset_url may be explicitly null in JSON — handle that case.
-        if (item.contains("tl2_preset_url") && item["tl2_preset_url"].is_string())
-            m.tl2_preset_url = item["tl2_preset_url"].get<std::string>();
-        for (auto &a : item.value("aliases", json::array()))
-            m.aliases.push_back(a.get<std::string>());
-        if (!m.name.empty()) entries.push_back(std::move(m));
-    }
-    return entries;
+    return t;
 }
 
-static const ModelEntry *find_model(const std::vector<ModelEntry> &models,
-                                    const std::string &key) {
-    for (auto &m : models) {
-        if (m.name == key) return &m;
-        for (auto &a : m.aliases)
-            if (a == key) return &m;
-    }
-    return nullptr;
+static void print_summary(const Timings &t,
+                          double wall_sec,
+                          int wall_tokens_approx,
+                          bool is_repl,
+                          int turns) {
+    // Prefer llama's own measurements; fall back to our wall-clock counts.
+    int    toks   = (t.eval_tokens    > 0) ? t.eval_tokens    : wall_tokens_approx;
+    double tps    = (t.eval_toks_sec  > 0) ? t.eval_toks_sec  : (wall_sec > 0 ? wall_tokens_approx / wall_sec : 0.0);
+    double dur    = (t.total_ms       > 0) ? t.total_ms / 1000.0 : wall_sec;
+    int    nthrd  = (t.n_threads      > 0) ? t.n_threads      : (int)std::thread::hardware_concurrency();
+
+    fprintf(stderr, "\n──────────────────────────────────────────────\n");
+    if (is_repl && turns > 1)
+        fprintf(stderr, "  turns            : %d\n", turns);
+    fprintf(stderr,     "  tokens generated : %d\n",  toks);
+    fprintf(stderr,     "  wall time        : %.2f s\n", dur);
+    fprintf(stderr,     "  avg throughput   : %.1f tok/s\n", tps);
+    fprintf(stderr,     "  kernel           : %s\n",  KERNEL_NAME);
+    fprintf(stderr,     "  threads          : %d\n",  nthrd);
+    fprintf(stderr,     "──────────────────────────────────────────────\n");
+    fflush(stderr);
 }
 
 // ---------------------------------------------------------------------------
-// Model resolution (name → local path, pulling if needed)
+// Subprocess runner used by --state mode
 // ---------------------------------------------------------------------------
 
-// Returns true if `arg` looks like a file path rather than a manifest name.
-static bool looks_like_path(const std::string &arg) {
-    return arg.find('/') != std::string::npos ||
-           arg.find('\\') != std::string::npos ||
-           arg.size() > 5 && arg.substr(arg.size() - 5) == ".gguf";
+#ifndef _WIN32
+
+// One "turn" of stats while we watch the pipes.
+struct TurnState {
+    hrc::time_point start;
+    bool            running       = false;  // tokens flowing right now
+    size_t          turn_bytes    = 0;
+    int             quiet_ticks   = 0;      // consecutive 100 ms ticks w/ no stdout
+    bool            ever_started  = false;
+};
+
+static void end_turn(TurnState &ts, double &total_sec_accum,
+                     size_t &total_bytes_accum, int &turns) {
+    live_clear();
+    double elapsed = clk::duration_cast<clk::milliseconds>(
+                         hrc::now() - ts.start).count() / 1000.0;
+    total_sec_accum   += elapsed;
+    total_bytes_accum += ts.turn_bytes;
+    ++turns;
+    ts.running     = false;
+    ts.turn_bytes  = 0;
+    ts.quiet_ticks = 0;
 }
 
-// Download url → dest using curl, invoked as a subprocess via execvp (not
-// std::system) so no shell is involved and neither the URL nor the dest path
-// can inject shell metacharacters.
-static bool curl_download(const std::string &url, const fs::path &dest) {
-    std::string dest_str = dest.string();
-#ifdef _WIN32
-    // On Windows use _spawnvp (synchronous, no shell).
-    const char *args[] = {
-        "curl", "-L", "--progress-bar", "-o",
-        dest_str.c_str(), url.c_str(), nullptr
-    };
-    int rc = _spawnvp(_P_WAIT, "curl", const_cast<char *const *>(args));
-    return rc == 0;
-#else
+// 1 tick = 100 ms of select() timeout.
+// After TURN_END_TICKS consecutive quiet ticks during generation → turn done.
+static constexpr int TURN_END_TICKS = 8;  // 800 ms
+
+static void run_with_stats(const std::string &cli,
+                           std::vector<std::string> args,
+                           bool is_repl) {
+    // Build null-terminated argv (args[0] = cli path by convention)
+    args.insert(args.begin(), cli);
+    std::vector<const char *> argv;
+    argv.reserve(args.size() + 1);
+    for (auto &a : args) argv.push_back(a.c_str());
+    argv.push_back(nullptr);
+
+    int pipe_out[2], pipe_err[2];
+    if (pipe(pipe_out) || pipe(pipe_err)) {
+        perror("bitnet: pipe"); exit(1);
+    }
+
     pid_t pid = fork();
-    if (pid < 0) { std::perror("bitnet: fork"); return false; }
+    if (pid < 0) { perror("bitnet: fork"); exit(1); }
+
     if (pid == 0) {
-        // child: exec curl directly — no shell, no metacharacter risk
-        const char *args[] = {
-            "curl", "-L", "--progress-bar", "-o",
-            dest_str.c_str(), url.c_str(), nullptr
-        };
-        execvp("curl", const_cast<char **>(args));
-        std::perror("bitnet: exec curl");
+        // child: connect its stdout/stderr to our pipes; stdin stays real TTY
+        dup2(pipe_out[1], STDOUT_FILENO);
+        dup2(pipe_err[1], STDERR_FILENO);
+        close(pipe_out[0]); close(pipe_out[1]);
+        close(pipe_err[0]); close(pipe_err[1]);
+        execvp(cli.c_str(), const_cast<char **>(argv.data()));
+        perror(("bitnet: exec: " + cli).c_str());
         _exit(1);
     }
+
+    // parent
+    close(pipe_out[1]); close(pipe_err[1]);
+
+    bool          out_open = true, err_open = true;
+    bool          gen_started = false;  // true once first stdout byte arrives
+    std::string   stderr_buf;           // buffered after gen starts; forwarded before
+    TurnState     ts;
+    double        total_sec   = 0.0;
+    size_t        total_bytes = 0;
+    int           turns       = 0;
+    char          rbuf[8192];
+
+    while (out_open || err_open) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        if (out_open) FD_SET(pipe_out[0], &rfds);
+        if (err_open) FD_SET(pipe_err[0], &rfds);
+        int maxfd = std::max(pipe_out[0], pipe_err[0]) + 1;
+        struct timeval tv = {0, 100000};  // 100 ms
+
+        int sel = select(maxfd, &rfds, nullptr, nullptr, &tv);
+
+        // ── stdout (model tokens) ───────────────────────────────────────────
+        bool got_stdout = false;
+        if (out_open && sel > 0 && FD_ISSET(pipe_out[0], &rfds)) {
+            ssize_t n = read(pipe_out[0], rbuf, sizeof(rbuf));
+            if (n > 0) {
+                (void)write(STDOUT_FILENO, rbuf, n);
+                got_stdout      = true;
+                gen_started     = true;
+                ts.turn_bytes  += (size_t)n;
+                ts.quiet_ticks  = 0;
+                if (!ts.running) {
+                    ts.start   = hrc::now();
+                    ts.running = true;
+                    ts.ever_started = true;
+                }
+            } else {
+                out_open = false;
+            }
+        }
+
+        // ── stderr (loading messages → forward; generation phase → buffer) ──
+        if (err_open && sel > 0 && FD_ISSET(pipe_err[0], &rfds)) {
+            ssize_t n = read(pipe_err[0], rbuf, sizeof(rbuf));
+            if (n > 0) {
+                if (!gen_started) {
+                    // loading phase: show to user in real-time
+                    (void)write(STDERR_FILENO, rbuf, n);
+                } else {
+                    // generation phase: buffer for timing parse + summary
+                    stderr_buf.append(rbuf, n);
+                }
+            } else {
+                err_open = false;
+            }
+        }
+
+        // ── live display & turn-end detection ──────────────────────────────
+        if (ts.running) {
+            if (!got_stdout) {
+                ++ts.quiet_ticks;
+                // REPL: detect end-of-turn after sustained quiet
+                if (is_repl && ts.quiet_ticks >= TURN_END_TICKS) {
+                    end_turn(ts, total_sec, total_bytes, turns);
+                    continue;
+                }
+            }
+            if (ts.running) {  // still in generation
+                double elapsed = clk::duration_cast<clk::milliseconds>(
+                                     hrc::now() - ts.start).count() / 1000.0;
+                // rough token estimate: average ~3 bytes/token for English
+                double approx_tps = elapsed > 0.05
+                                    ? (ts.turn_bytes / 3.5) / elapsed
+                                    : 0.0;
+                live_update(approx_tps, elapsed);
+            }
+        }
+    }
+
+    // Flush any remaining turn that didn't end via quiet detection
+    if (ts.running)
+        end_turn(ts, total_sec, total_bytes, turns);
+
+    live_clear();
+
+    // Forward any buffered stderr to the user now (timing lines, etc.)
+    if (!stderr_buf.empty())
+        fwrite(stderr_buf.data(), 1, stderr_buf.size(), stderr);
+    fflush(stderr);
+
+    // Wait for child
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) { std::perror("bitnet: waitpid"); return false; }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#endif
+    waitpid(pid, &status, 0);
+
+    // Parse llama-cli timing and print summary
+    Timings t = parse_llama_stderr(stderr_buf);
+    // rough wall-clock token count (byte-based) as fallback
+    int approx_toks = (int)(total_bytes / 3.5);
+    print_summary(t, total_sec, approx_toks, is_repl, turns > 0 ? turns : 1);
+
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    exit(rc);
 }
 
-// Ensure the model is local; return its path (or empty on failure).
-static fs::path pull_model(const ModelEntry &m, bool verbose = true) {
-    std::error_code ec;
-    fs::create_directories(cache_dir(), ec);
+#else  // _WIN32 stub — compile-time placeholder; extend if Windows support needed
 
-    fs::path dest = cache_dir() / (m.name + ".gguf");
-    if (fs::exists(dest)) {
-        if (verbose)
-            std::cout << "bitnet: using cached model at " << dest << "\n";
-        return dest;
-    }
-
-    if (m.gguf_url.empty()) {
-        std::cerr << "bitnet: no gguf_url for model '" << m.name << "'\n";
-        return {};
-    }
-
-    std::cout << "bitnet: pulling " << m.name << "\n"
-              << "  from " << m.gguf_url << "\n"
-              << "  to   " << dest << "\n";
-
-    if (!m.tl2_preset_url.empty())
-        std::cout << "  note: a TL2 preset is available for this model "
-                     "(tl2_preset_url in models.json); this build defaults to "
-                     "the I2_S-compiled binary — rebuild with TL2 to use it.\n";
-
-    if (!curl_download(m.gguf_url, dest)) {
-        std::cerr << "bitnet: download failed\n";
-        fs::remove(dest, ec);  // clean partial file
-        return {};
-    }
-    std::cout << "bitnet: pull complete → " << dest << "\n";
-    return dest;
+static void run_with_stats(const std::string &, std::vector<std::string>, bool) {
+    fprintf(stderr, "bitnet: --state mode is not yet supported on Windows\n");
+    exit(1);
 }
 
-// Resolve a model argument to an absolute local path.
-// If it looks like a path, return it directly; otherwise consult manifest.
-static fs::path resolve_model(const std::string &arg,
-                              const std::vector<ModelEntry> &models,
-                              bool auto_pull) {
-    if (looks_like_path(arg)) return fs::path(arg);
-
-    const ModelEntry *m = find_model(models, arg);
-    if (!m) {
-        // Not in manifest — maybe it's a bare filename without slashes
-        std::cerr << "bitnet: model '" << arg << "' not found in manifest.\n"
-                  << "  Run 'bitnet list' to see known models, or pass a full "
-                     "file path.\n";
-        return {};
-    }
-
-    // Check cache first
-    fs::path cached = cache_dir() / (m->name + ".gguf");
-    if (fs::exists(cached)) {
-        if (!m->tl2_preset_url.empty())
-            std::cout << "bitnet: using TL2 preset available for this model "
-                         "(current binary defaults to I2_S; rebuild with TL2 "
-                         "to activate it)\n";
-        return cached;
-    }
-
-    if (!auto_pull) {
-        std::cerr << "bitnet: model '" << arg << "' not in cache. "
-                     "Run 'bitnet pull " << arg << "' first.\n";
-        return {};
-    }
-
-    return pull_model(*m);
-}
+#endif  // !_WIN32
 
 // ---------------------------------------------------------------------------
-// exec helpers
+// exec helper (replaces current process — no fork overhead for non-state runs)
 // ---------------------------------------------------------------------------
 
-// Build a null-terminated argv vector from a list of strings and exec.
-// On Unix this replaces the current process (signals, fd, etc. pass through).
-// On Windows we use _execvp which does the same.
 [[noreturn]] static void exec_binary(const std::string &bin,
                                      std::vector<std::string> args) {
-    // args[0] should be the binary name by convention
     args.insert(args.begin(), bin);
-
-    std::vector<const char *> cargs;
-    cargs.reserve(args.size() + 1);
-    for (auto &a : args) cargs.push_back(a.c_str());
-    cargs.push_back(nullptr);
-
-#ifdef _WIN32
-    _execvp(bin.c_str(), const_cast<char *const *>(cargs.data()));
+    std::vector<const char *> argv;
+    argv.reserve(args.size() + 1);
+    for (auto &a : args) argv.push_back(a.c_str());
+    argv.push_back(nullptr);
+#ifndef _WIN32
+    execvp(bin.c_str(), const_cast<char **>(argv.data()));
 #else
-    execvp(bin.c_str(), const_cast<char **>(cargs.data()));
+    _execvp(bin.c_str(), const_cast<char *const *>(argv.data()));
 #endif
-    // execvp only returns on failure
-    std::perror(("bitnet: exec failed: " + bin).c_str());
-    std::exit(1);
+    perror(("bitnet: exec: " + bin).c_str());
+    exit(1);
 }
 
 // ---------------------------------------------------------------------------
-// Subcommand implementations
+// Commands
 // ---------------------------------------------------------------------------
 
-static void cmd_list(const std::vector<ModelEntry> &models,
-                     const std::optional<fs::path> &manifest_path) {
-    if (models.empty()) {
-        std::cout << "bitnet: no models in manifest";
-        if (manifest_path) std::cout << " (" << *manifest_path << ")";
-        std::cout << "\n";
-        return;
-    }
-    std::cout << "Known models";
-    if (manifest_path) std::cout << " (from " << *manifest_path << ")";
-    std::cout << ":\n\n";
-    for (auto &m : models) {
-        std::cout << "  " << m.name;
-        if (!m.aliases.empty()) {
-            std::cout << "  (aliases: ";
-            for (size_t i = 0; i < m.aliases.size(); ++i)
-                std::cout << (i ? ", " : "") << m.aliases[i];
-            std::cout << ")";
-        }
-        std::cout << "\n";
-        if (!m.description.empty()) std::cout << "    " << m.description << "\n";
-        std::cout << "    quant: " << m.quant;
-        if (!m.tl2_preset_url.empty()) std::cout << "  [TL2 preset available]";
-        std::cout << "\n";
-
-        fs::path cached = cache_dir() / (m.name + ".gguf");
-        std::cout << "    cache: ";
-        if (fs::exists(cached)) std::cout << "✓ " << cached;
-        else std::cout << "not downloaded";
-        std::cout << "\n\n";
-    }
-}
-
-static void cmd_pull(const std::string &name,
-                     const std::vector<ModelEntry> &models) {
-    const ModelEntry *m = find_model(models, name);
-    if (!m) {
-        std::cerr << "bitnet: unknown model '" << name
-                  << "'. Run 'bitnet list' to see available models.\n";
-        std::exit(1);
-    }
-    auto path = pull_model(*m, /*verbose=*/true);
-    if (path.empty()) std::exit(1);
-}
-
-[[noreturn]] static void cmd_run(const std::string &model_arg,
-                                 const std::vector<std::string> &extra_argv,
-                                 const std::vector<ModelEntry> &models,
-                                 const fs::path &bin_dir) {
-    auto model_path = resolve_model(model_arg, models, /*auto_pull=*/true);
-    if (model_path.empty()) std::exit(1);
-
-    fs::path cli = sibling_binary(bin_dir, "llama-cli");
-
-    // Base flags: disable GPU offload (BitNet is CPU-only), batch=1 for
-    // 1-bit kernels, pass the resolved model.  Any extra argv is appended
-    // verbatim so power users can still pass -t, -c, --temp etc.
-    std::vector<std::string> args = {
-        "-m", model_path.string(),
-        "-ngl", "0",
-        "-b", "1",
-    };
-
-    // Optional positional prompt: if the FIRST extra arg doesn't start with
-    // '-', treat it as the prompt text and inject '-p' before it.  Everything
-    // after that is forwarded verbatim — flag values like "-n 64" are never
-    // misidentified as prompts because we only inspect [0].
-    size_t start = 0;
-    if (!extra_argv.empty() && !extra_argv[0].empty() && extra_argv[0][0] != '-') {
-        args.push_back("-p");
-        args.push_back(extra_argv[0]);
-        start = 1;
-    }
-    for (size_t i = start; i < extra_argv.size(); ++i)
-        args.push_back(extra_argv[i]);
-
-    exec_binary(cli.string(), std::move(args));
-}
-
-[[noreturn]] static void cmd_serve(const std::string &model_arg,
-                                   const std::vector<std::string> &extra_argv,
-                                   const std::vector<ModelEntry> &models,
-                                   const fs::path &bin_dir) {
-    auto model_path = resolve_model(model_arg, models, /*auto_pull=*/true);
-    if (model_path.empty()) std::exit(1);
-
-    fs::path srv = sibling_binary(bin_dir, "llama-server");
-
-    std::vector<std::string> args = {
-        "-m", model_path.string(),
-        "-ngl", "0",
-        "-cb",              // continuous batching
-        "--host", "127.0.0.1",
-        "--port", "8080",
-    };
-    for (auto &a : extra_argv) args.push_back(a);
-
-    std::cout << "bitnet: starting llama-server on 127.0.0.1:8080 …\n";
-    exec_binary(srv.string(), std::move(args));
-}
-
-// ---------------------------------------------------------------------------
-// Usage / main
-// ---------------------------------------------------------------------------
-
-static void print_usage(const char *prog) {
-    std::cout <<
+static void cmd_help(const char *prog) {
+    printf(
         "Usage:\n"
-        "  " << prog << " run   <model> [prompt] [llama-cli flags...]\n"
-        "  " << prog << " serve <model> [llama-server flags...]\n"
-        "  " << prog << " pull  <name>\n"
-        "  " << prog << " list\n"
+        "  %s run <model.gguf> [--state] [prompt]\n"
         "\n"
-        "<model> is either a name from 'bitnet list' or a path to a .gguf file.\n"
+        "  <model.gguf>  Path to a local GGUF model file.\n"
         "\n"
-        "Cache directory: ~/.bitnet/models/\n"
-        "Manifest:        models.json (repo root or ~/.bitnet/models.json)\n";
+        "  No prompt     Interactive REPL — type a message, get a response,\n"
+        "                repeat. Ctrl-D or /bye exits.\n"
+        "\n"
+        "  With prompt   One-shot: stream tokens to stdout, then exit.\n"
+        "\n"
+        "  --state       Add live tok/s display during generation and a\n"
+        "                summary block (tokens, time, throughput, kernel,\n"
+        "                threads) printed after each turn.\n"
+        "\n"
+        "  %s help\n"
+        "                Print this message.\n",
+        prog, prog);
 }
 
-int main(int argc, char *argv[]) {
-    if (argc < 2) { print_usage(argv[0]); return 1; }
-
-    std::string subcmd = argv[1];
-
-    if (subcmd == "-h" || subcmd == "--help" || subcmd == "help") {
-        print_usage(argv[0]);
-        return 0;
+[[noreturn]] static void cmd_run(int argc, char **argv,
+                                 const fs::path &bin_dir) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s run <model.gguf> [--state] [prompt]\n",
+                argv[0]);
+        exit(1);
     }
 
-    // Locate manifest
-    fs::path bd = self_dir(argv[0]);
-    auto manifest_path = find_manifest(bd);
-    std::vector<ModelEntry> models;
-    if (manifest_path) {
-        models = load_manifest(*manifest_path);
+    std::string model = argv[2];
+
+    // Parse remaining args: extract --state flag, collect prompt words
+    bool show_state = false;
+    std::vector<std::string> prompt_words;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--state") {
+            show_state = true;
+        } else {
+            prompt_words.push_back(a);
+        }
+    }
+
+    // Join prompt words into a single string
+    std::string prompt;
+    for (size_t i = 0; i < prompt_words.size(); ++i) {
+        if (i) prompt += ' ';
+        prompt += prompt_words[i];
+    }
+    bool is_repl = prompt.empty();
+
+    // Locate sibling llama-cli
+    std::string cli = sibling_binary(bin_dir, "llama-cli");
+
+    // Build base args: disable GPU offload, batch=1 for 1-bit kernels
+    std::vector<std::string> args = {
+        "-m",   model,
+        "-ngl", "0",
+        "-b",   "1",
+    };
+
+    if (is_repl) {
+        args.push_back("-i");   // interactive mode
     } else {
-        // Non-fatal: user might be passing raw paths
-        std::cerr << "bitnet: warning: models.json not found — "
-                     "named models unavailable\n";
+        args.push_back("-p");
+        args.push_back(prompt);
     }
 
-    if (subcmd == "list") {
-        cmd_list(models, manifest_path);
+    if (show_state) {
+        // Add verbose flag so llama-cli emits timing to stderr
+        args.push_back("-v");
+        run_with_stats(cli, std::move(args), is_repl);
+        // run_with_stats calls exit()
+    }
+
+    // Non-state: replace current process cleanly
+    exec_binary(cli, std::move(args));
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        cmd_help(argv[0]);
+        return 1;
+    }
+
+    fs::path bd  = self_dir(argv[0]);
+    std::string sub = argv[1];
+
+    if (sub == "run") {
+        cmd_run(argc, argv, bd);  // [[noreturn]]
+    }
+
+    if (sub == "help" || sub == "-h" || sub == "--help") {
+        cmd_help(argv[0]);
         return 0;
     }
 
-    if (subcmd == "pull") {
-        if (argc < 3) { std::cerr << "Usage: bitnet pull <name>\n"; return 1; }
-        cmd_pull(argv[2], models);
-        return 0;
-    }
-
-    if (subcmd == "run") {
-        if (argc < 3) {
-            std::cerr << "Usage: bitnet run <model> [prompt] [flags...]\n";
-            return 1;
-        }
-        std::string model_arg = argv[2];
-        std::vector<std::string> extra(argv + 3, argv + argc);
-        cmd_run(model_arg, extra, models, bd);
-        // never returns
-    }
-
-    if (subcmd == "serve") {
-        if (argc < 3) {
-            std::cerr << "Usage: bitnet serve <model> [flags...]\n";
-            return 1;
-        }
-        std::string model_arg = argv[2];
-        std::vector<std::string> extra(argv + 3, argv + argc);
-        cmd_serve(model_arg, extra, models, bd);
-        // never returns
-    }
-
-    std::cerr << "bitnet: unknown subcommand '" << subcmd << "'\n";
-    print_usage(argv[0]);
+    fprintf(stderr, "bitnet: unknown command '%s'\n", sub.c_str());
+    cmd_help(argv[0]);
     return 1;
 }

@@ -1,110 +1,78 @@
-# `bitnet` CLI
+# BitNet CLI
 
-The `bitnet` binary is a thin subcommand dispatcher that wraps
-`llama-cli` and `llama-server` (the inherited llama.cpp binaries) behind
-a single, user-friendly interface.  End-users never need to touch Python,
-raw llama flags, or build steps.
+`bitnet` is a thin C++ dispatcher that wraps `llama-cli` with a clean two-command interface for running 1-bit LLMs.
 
-## Build
+## Commands
 
-Build as part of the normal CMake configure step — the `bitnet` target is
-included automatically when you build the project:
+### `bitnet run`
+
+```
+bitnet run <model.gguf> [--state] [prompt words …]
+```
+
+| Form | Behaviour |
+|---|---|
+| `bitnet run model.gguf` | Interactive REPL — passes `-i` to `llama-cli` |
+| `bitnet run model.gguf Hello world` | One-shot — joins words into `-p "Hello world"` |
+| `bitnet run model.gguf --state …` | Same as above, plus live throughput display and a summary block |
+
+**`--state` flag**
+
+Forks `llama-cli` with a pipe so the dispatcher can track byte counts and wall time. During generation it prints a live `~X tok/s` counter on stderr. After the run it prints:
+
+```
+─────────────────────────────────────────────────────
+ tokens generated : 312
+ wall time        : 4.21 s
+ throughput       : 74.1 tok/s
+ threads          : 8
+ kernel           : I2_S
+─────────────────────────────────────────────────────
+```
+
+The kernel label (`I2_S`, `TL1`, or `TL2`) is baked in at compile time by `CMakeLists.txt`.
+
+### `bitnet help`
+
+Prints a usage summary.
+
+## Installation (Ubuntu)
 
 ```bash
-# Standard I2_S build (with AVX512 for this Replit box):
+bash install.sh
+```
+
+The installer:
+1. Checks for `git`, `cmake`, and `g++`
+2. Detects AVX-512 support from `/proc/cpuinfo` and enables it automatically
+3. Clones / updates the repo to `~/.bitnet/src`
+4. Builds the binary with CMake
+5. Symlinks it to `~/.local/bin/bitnet`
+
+Prompt before any `sudo apt-get` call.
+
+## Building manually
+
+```bash
+# Standard AVX2 build (recommended baseline)
+python3 setup_env.py --quant-type i2_s
+
+# Opt into AVX-512 (only if the CPU supports avx512f + avx512vnni)
 python3 setup_env.py --quant-type i2_s --use-avx512
-
-# The bitnet binary lands alongside llama-cli / llama-server:
-ls build/bin/bitnet
 ```
 
-## Usage
+The `bitnet` binary is written to `build/bin/bitnet`.
 
-```
-bitnet run   <model> [prompt] [llama-cli flags...]
-bitnet serve <model> [llama-server flags...]
-bitnet pull  <name>
-bitnet list
-```
-
-`<model>` is either:
-- A **name** from `bitnet list` (e.g. `bitnet-2b-4t`, alias `2b`) — the
-  model is resolved from the cache and pulled automatically if absent.
-- A **file path** to a `.gguf` file — passed directly without any manifest
-  lookup.
-
-### Examples
+## Quick start
 
 ```bash
-# One-command inference (auto-pulls model on first run):
-build/bin/bitnet run 2b "What is the capital of France?"
+# Interactive REPL
+bitnet run ./models/my-model.gguf
 
-# Chat mode (-cnv is passed through to llama-cli):
-build/bin/bitnet run 2b -cnv
-
-# Use an explicit file path instead of a manifest name:
-build/bin/bitnet run models/bitnet_b1_58-3B/ggml-model-i2_s.gguf "Hello"
-
-# Start a REST server on 127.0.0.1:8080:
-build/bin/bitnet serve 2b
-
-# Download a model without running it:
-build/bin/bitnet pull bitnet-2b-4t
-
-# See all known models and cache status:
-build/bin/bitnet list
+# One-shot with throughput summary
+bitnet run ./models/my-model.gguf --state "Explain 1-bit quantisation in one sentence"
 ```
 
-### Passing extra flags
+## Model format
 
-Any flags after the model argument are forwarded verbatim to the
-underlying binary.  A bare string (no leading `-`) before the first flag
-is treated as the prompt:
-
-```bash
-# Equivalent: bitnet run 2b -p "Hello" -n 64 -t 4
-build/bin/bitnet run 2b "Hello" -n 64 -t 4
-```
-
-## Model manifest (`models.json`)
-
-`models.json` at the repo root lists known BitNet models with their
-Hugging Face GGUF URLs and quantisation type.  `bitnet pull` downloads
-from this manifest; `bitnet list` shows its contents.
-
-To add a private or custom model, copy `models.json` to
-`~/.bitnet/models.json` (takes priority) and add your entry:
-
-```json
-{
-  "models": [
-    {
-      "name": "my-model",
-      "aliases": ["mm"],
-      "description": "My fine-tuned BitNet model",
-      "quant": "i2_s",
-      "gguf_url": "https://example.com/my-model.gguf",
-      "tl2_preset_url": null
-    }
-  ]
-}
-```
-
-## Cache directory
-
-Downloaded models are stored in `~/.bitnet/models/` as
-`<model-name>.gguf`.
-
-## Design notes
-
-- **No Python required at runtime.**  The dispatcher is pure C++17.
-- **No inference reimplementation.**  `bitnet run` and `bitnet serve`
-  call `execvp(2)` (Unix) / `_execvp` (Windows) to replace the current
-  process with `llama-cli` / `llama-server`.  Signals, stdin/stdout, and
-  exit codes pass through transparently.
-- **TL2 note.** If a model in the manifest has a `tl2_preset_url` set, the
-  CLI prints a notice but does not switch kernels at runtime — TL2 requires
-  a separate per-model compile pass.  See `docs/codegen.md` and the
-  `tl2-investigation` branch for details.
-- **Thread count / AVX512.** The dispatcher inherits whatever the binary was
-  compiled with.  It does not add or remove `-t` flags — see `docs/build.md`.
+The model must be a local `.gguf` file quantised to the format expected by this build (typically `I2_S`). No network access or manifest lookup is performed at runtime.

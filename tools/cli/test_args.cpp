@@ -1,167 +1,172 @@
 // tools/cli/test_args.cpp
 //
-// Unit tests for bitnet CLI argument-building logic.
-// Tests the rules documented in docs/cli.md:
-//   - `bitnet run <model> [prompt] [flags...]`
-//   - A bare first arg (no leading '-') becomes `-p <prompt>`; everything
-//     after it is forwarded verbatim.
-//   - If the first extra arg starts with '-', no '-p' is injected and all
-//     args are forwarded verbatim.
+// Unit tests for the bitnet run argument-building logic.
 //
-// Build target: bitnet-test  (see CMakeLists.txt)
-// Run:          build/bin/bitnet-test
+// Rules under test (mirrors bitnet.cpp exactly):
+//   bitnet run <model> [--state] [prompt words...]
+//
+//   • --state is stripped and never forwarded to llama-cli
+//   • If prompt_words is non-empty, first word is NOT checked mid-stream;
+//     all prompt words are joined and -p is prepended as a single block.
+//     (Unlike the old per-token scan, the new code joins first then prepends.)
+//   • -i (interactive) is added when there is no prompt.
+//   • Base flags: -m <model> -ngl 0 -b 1
+//   • In --state mode, -v is appended (tested separately).
 
 #include <cassert>
 #include <iostream>
 #include <string>
 #include <vector>
 
-// ── Replicate the arg-building logic from cmd_run ────────────────────────────
-// This mirrors the logic in bitnet.cpp so changes there must be mirrored here.
-// If the functions diverge, the tests will catch it.
+// ── Replicate arg logic from cmd_run in bitnet.cpp ────────────────────────────
+// Must stay in sync with the production code.
 
 static std::vector<std::string>
-build_run_args(const std::string &model_path,
-               const std::vector<std::string> &extra_argv)
+build_run_args(const std::string &model,
+               const std::vector<std::string> &extra,   // argv[3..] as given
+               bool *out_state = nullptr,
+               bool *out_verbose = nullptr)
 {
+    bool show_state = false;
+    std::vector<std::string> prompt_words;
+
+    for (auto &a : extra) {
+        if (a == "--state") { show_state = true; }
+        else                { prompt_words.push_back(a); }
+    }
+
+    if (out_state)   *out_state   = show_state;
+    if (out_verbose) *out_verbose = show_state; // -v added iff --state
+
+    bool is_repl = prompt_words.empty();
+
     std::vector<std::string> args = {
-        "-m", model_path,
+        "-m",   model,
         "-ngl", "0",
-        "-b", "1",
+        "-b",   "1",
     };
 
-    // Optional positional prompt: if the FIRST extra arg doesn't start with
-    // '-', treat it as the prompt text and inject '-p' before it.  Everything
-    // after that is forwarded verbatim — flag values like "-n 64" are never
-    // misidentified as prompts because we only inspect [0].
-    size_t start = 0;
-    if (!extra_argv.empty() && !extra_argv[0].empty() && extra_argv[0][0] != '-') {
+    if (is_repl) {
+        args.push_back("-i");
+    } else {
+        std::string prompt;
+        for (size_t i = 0; i < prompt_words.size(); ++i) {
+            if (i) prompt += ' ';
+            prompt += prompt_words[i];
+        }
         args.push_back("-p");
-        args.push_back(extra_argv[0]);
-        start = 1;
+        args.push_back(prompt);
     }
-    for (size_t i = start; i < extra_argv.size(); ++i)
-        args.push_back(extra_argv[i]);
+
+    if (show_state) args.push_back("-v");
 
     return args;
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
+// ── Test harness ──────────────────────────────────────────────────────────────
 
-static int tests_run  = 0;
-static int tests_fail = 0;
+static int tests_run = 0, tests_fail = 0;
 
 static void check(const std::string &name,
                   const std::vector<std::string> &got,
-                  const std::vector<std::string> &expected)
-{
+                  const std::vector<std::string> &want) {
     ++tests_run;
-    if (got == expected) {
+    if (got == want) {
         std::cout << "  PASS  " << name << "\n";
-    } else {
-        ++tests_fail;
-        std::cout << "  FAIL  " << name << "\n";
-        std::cout << "    expected: ";
-        for (auto &s : expected) std::cout << "[" << s << "] "; std::cout << "\n";
-        std::cout << "    got:      ";
-        for (auto &s : got)      std::cout << "[" << s << "] "; std::cout << "\n";
+        return;
     }
+    ++tests_fail;
+    std::cout << "  FAIL  " << name << "\n";
+    std::cout << "    want:";
+    for (auto &s : want) std::cout << " [" << s << "]";
+    std::cout << "\n    got: ";
+    for (auto &s : got)  std::cout << " [" << s << "]";
+    std::cout << "\n";
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
-
-static void test_no_extra_args() {
-    // bitnet run model   →   llama-cli -m model -ngl 0 -b 1
-    auto got = build_run_args("model.gguf", {});
-    check("no extra args",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1"});
+static void check_bool(const std::string &name, bool got, bool want) {
+    ++tests_run;
+    if (got == want) { std::cout << "  PASS  " << name << "\n"; return; }
+    ++tests_fail;
+    std::cout << "  FAIL  " << name
+              << " (want " << want << ", got " << got << ")\n";
 }
 
-static void test_bare_prompt_only() {
-    // bitnet run model "Hello"  →  ... -p "Hello"
-    auto got = build_run_args("model.gguf", {"Hello"});
-    check("bare prompt only",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1","-p","Hello"});
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+static void t_no_args_gives_interactive() {
+    auto got = build_run_args("m.gguf", {});
+    check("no extra args → -i (REPL)",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-i"});
 }
 
-static void test_prompt_then_flags() {
-    // bitnet run model "Hello" -n 64 -t 4
-    // "64" and "4" must NOT be re-detected as prompts
-    auto got = build_run_args("model.gguf", {"Hello", "-n", "64", "-t", "4"});
-    check("prompt then flags",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1",
-           "-p","Hello","-n","64","-t","4"});
+static void t_one_shot_single_word() {
+    auto got = build_run_args("m.gguf", {"Hello"});
+    check("single prompt word → -p Hello",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-p","Hello"});
 }
 
-static void test_flags_only_no_prompt_injection() {
-    // bitnet run model -n 64 -t 4  →  no -p added, 64 not treated as prompt
-    auto got = build_run_args("model.gguf", {"-n", "64", "-t", "4"});
-    check("flags only — no -p injection",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1","-n","64","-t","4"});
+static void t_one_shot_multi_word() {
+    // Multi-word prompts: the caller already splits them as separate argv tokens.
+    // build_run_args joins them back with spaces.
+    auto got = build_run_args("m.gguf", {"What","is","France?"});
+    check("multi-word prompt joined",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-p","What is France?"});
 }
 
-static void test_conversation_flag() {
-    // bitnet run model -cnv  →  -cnv forwarded verbatim, no -p
-    auto got = build_run_args("model.gguf", {"-cnv"});
-    check("conversation flag (-cnv)",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1","-cnv"});
+static void t_state_flag_stripped_repl() {
+    bool state_flag = false;
+    auto got = build_run_args("m.gguf", {"--state"}, &state_flag);
+    // --state with no prompt → REPL + -i + -v; --state itself not forwarded
+    check("--state only → REPL + -v",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-i","-v"});
+    check_bool("state flag parsed", state_flag, true);
 }
 
-static void test_flag_value_not_treated_as_prompt() {
-    // bitnet run model -n 128  →  "128" is a flag value, not a prompt
-    // (first arg starts with '-', so we never inspect subsequent args)
-    auto got = build_run_args("model.gguf", {"-n", "128"});
-    check("flag value not treated as prompt",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1","-n","128"});
+static void t_state_flag_stripped_oneshot() {
+    bool state_flag = false;
+    auto got = build_run_args("m.gguf", {"--state","Hello"}, &state_flag);
+    check("--state + prompt → one-shot + -v, --state not forwarded",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-p","Hello","-v"});
+    check_bool("state flag parsed (before prompt)", state_flag, true);
 }
 
-static void test_explicit_dash_p_passthrough() {
-    // bitnet run model -p "My prompt" -n 32
-    // User already passes -p; we add nothing
-    auto got = build_run_args("model.gguf", {"-p", "My prompt", "-n", "32"});
-    check("explicit -p passthrough",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1","-p","My prompt","-n","32"});
+static void t_state_after_prompt() {
+    // --state can appear anywhere in extra args; all non-flag words → prompt
+    bool state_flag = false;
+    auto got = build_run_args("m.gguf", {"Hello","--state"}, &state_flag);
+    check("prompt then --state → same result",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-p","Hello","-v"});
+    check_bool("state flag parsed (after prompt)", state_flag, true);
 }
 
-static void test_prompt_with_spaces() {
-    // Prompt arrives as a single string (shell already did the quoting)
-    auto got = build_run_args("model.gguf", {"What is the capital of France?", "-n", "64"});
-    check("multi-word prompt (single token after shell quoting)",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1",
-           "-p","What is the capital of France?","-n","64"});
+static void t_no_state_no_v() {
+    bool state_flag = false;
+    auto got = build_run_args("m.gguf", {"Hi"}, &state_flag);
+    check("no --state → no -v appended",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-p","Hi"});
+    check_bool("state flag false", state_flag, false);
 }
 
-static void test_empty_first_arg_treated_as_flag_group() {
-    // Edge case: empty string first arg — don't inject -p (empty[0] guard)
-    auto got = build_run_args("model.gguf", {""});
-    // "" is not a non-dash, non-empty token — treated as verbatim
-    check("empty first arg not treated as prompt",
-          got,
-          {"-m","model.gguf","-ngl","0","-b","1",""});
+static void t_multiple_words_with_state() {
+    auto got = build_run_args("m.gguf", {"--state","Tell","me","a","joke"});
+    check("--state + 4-word prompt joined",
+          got, {"-m","m.gguf","-ngl","0","-b","1","-p","Tell me a joke","-v"});
 }
 
-// ── main ─────────────────────────────────────────────────────────────────────
+// ── main ──────────────────────────────────────────────────────────────────────
 
 int main() {
     std::cout << "bitnet-test: argument-building unit tests\n\n";
 
-    test_no_extra_args();
-    test_bare_prompt_only();
-    test_prompt_then_flags();
-    test_flags_only_no_prompt_injection();
-    test_conversation_flag();
-    test_flag_value_not_treated_as_prompt();
-    test_explicit_dash_p_passthrough();
-    test_prompt_with_spaces();
-    test_empty_first_arg_treated_as_flag_group();
+    t_no_args_gives_interactive();
+    t_one_shot_single_word();
+    t_one_shot_multi_word();
+    t_state_flag_stripped_repl();
+    t_state_flag_stripped_oneshot();
+    t_state_after_prompt();
+    t_no_state_no_v();
+    t_multiple_words_with_state();
 
     std::cout << "\n" << tests_run << " tests, " << tests_fail << " failures\n";
     return tests_fail == 0 ? 0 : 1;
