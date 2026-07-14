@@ -29,7 +29,8 @@
 #  include <process.h>   // _execvp / _spawnvp
 #  include <windows.h>
 #else
-#  include <unistd.h>    // execvp
+#  include <unistd.h>    // execvp, fork
+#  include <sys/wait.h>  // waitpid
 #endif
 
 #include "json.hpp"
@@ -171,12 +172,36 @@ static bool looks_like_path(const std::string &arg) {
            arg.size() > 5 && arg.substr(arg.size() - 5) == ".gguf";
 }
 
-// Download url → dest using the system `curl`.  Returns true on success.
+// Download url → dest using curl, invoked as a subprocess via execvp (not
+// std::system) so no shell is involved and neither the URL nor the dest path
+// can inject shell metacharacters.
 static bool curl_download(const std::string &url, const fs::path &dest) {
-    std::string cmd = "curl -L --progress-bar -o \"" + dest.string() +
-                      "\" \"" + url + "\"";
-    int rc = std::system(cmd.c_str());
+    std::string dest_str = dest.string();
+#ifdef _WIN32
+    // On Windows use _spawnvp (synchronous, no shell).
+    const char *args[] = {
+        "curl", "-L", "--progress-bar", "-o",
+        dest_str.c_str(), url.c_str(), nullptr
+    };
+    int rc = _spawnvp(_P_WAIT, "curl", const_cast<char *const *>(args));
     return rc == 0;
+#else
+    pid_t pid = fork();
+    if (pid < 0) { std::perror("bitnet: fork"); return false; }
+    if (pid == 0) {
+        // child: exec curl directly — no shell, no metacharacter risk
+        const char *args[] = {
+            "curl", "-L", "--progress-bar", "-o",
+            dest_str.c_str(), url.c_str(), nullptr
+        };
+        execvp("curl", const_cast<char **>(args));
+        std::perror("bitnet: exec curl");
+        _exit(1);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) { std::perror("bitnet: waitpid"); return false; }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
 }
 
 // Ensure the model is local; return its path (or empty on failure).
@@ -343,16 +368,18 @@ static void cmd_pull(const std::string &name,
         "-b", "1",
     };
 
-    // If extra_argv contains a bare string that doesn't start with '-',
-    // treat the first one as the prompt (for `bitnet run model "hello"`).
-    bool found_prompt = false;
-    for (auto &a : extra_argv) {
-        if (!found_prompt && !a.empty() && a[0] != '-') {
-            args.push_back("-p");
-            found_prompt = true;
-        }
-        args.push_back(a);
+    // Optional positional prompt: if the FIRST extra arg doesn't start with
+    // '-', treat it as the prompt text and inject '-p' before it.  Everything
+    // after that is forwarded verbatim — flag values like "-n 64" are never
+    // misidentified as prompts because we only inspect [0].
+    size_t start = 0;
+    if (!extra_argv.empty() && !extra_argv[0].empty() && extra_argv[0][0] != '-') {
+        args.push_back("-p");
+        args.push_back(extra_argv[0]);
+        start = 1;
     }
+    for (size_t i = start; i < extra_argv.size(); ++i)
+        args.push_back(extra_argv[i]);
 
     exec_binary(cli.string(), std::move(args));
 }

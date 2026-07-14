@@ -25,3 +25,26 @@ endif()
 set_target_properties(bitnet PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
+
+# ── Argument-parsing unit tests ──────────────────────────────────────────────
+# Pure C++17, no external deps — exercises the run-arg-building logic that
+# determines when/how the optional positional prompt becomes -p <text>.
+
+add_executable(bitnet-test test_args.cpp)
+
+target_compile_features(bitnet-test PRIVATE cxx_std_17)
+
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_libraries(bitnet-test PRIVATE stdc++fs)
+endif()
+
+set_target_properties(bitnet-test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+
+# Register with CTest so `cmake --build build --target test` picks it up
+enable_testing()
+add_test(NAME bitnet-arg-parsing
+         COMMAND ${CMAKE_BINARY_DIR}/bin/bitnet-test
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
